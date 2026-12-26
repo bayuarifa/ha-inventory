@@ -7,10 +7,11 @@ from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import Response as _Response
 
-# ZLINK INVENTORY v0.3.1
+# ZLINK INVENTORY v0.4.0
 # Peran   : admin (owner), tim (tim internal), borrower (warga)
 # Barang  : Inventory ZLINK atau Inventory Gang, dengan jumlah (qty)
-# Pinjaman: diajukan warga/tim, atau dicatat langsung oleh admin
+# Kode    : otomatis  <ZL|GG>-<KATEGORI>-<URUT>, contoh ZL-MSN-001
+# Kategori: ditebak otomatis dari nama barang (bisa diganti manual)
 
 DATA = Path(os.getenv('DATA_DIR', '/data'))
 DATA.mkdir(parents=True, exist_ok=True)
@@ -22,6 +23,7 @@ if not KEY.exists():
 
 ROLES = {'admin': 'Admin', 'tim': 'Tim Internal', 'borrower': 'Warga'}
 OWNERS = {'pribadi': 'Inventory ZLINK', 'gang': 'Inventory Gang'}
+CODE_PREFIX = {'pribadi': 'ZL', 'gang': 'GG'}
 STATUS = {
     'pending': 'Menunggu persetujuan',
     'approved': 'Dipinjam',
@@ -32,6 +34,57 @@ STATUS = {
 }
 ACTIVE = ('pending', 'approved', 'return_requested')
 ACTIVE_SQL = "('pending','approved','return_requested')"
+
+# Urutan = prioritas. Yang lebih spesifik harus di atas
+# (misalnya "mata bor" harus dibaca sebelum "bor").
+CATEGORIES = [
+    ('PNY', 'Toolbox & Penyimpanan', ['toolbox', 'tool box', 'kotak perkakas', 'kotak alat']),
+    ('MTB', 'Mata Bor & Aksesori Mesin', ['mata', 'bit', 'chuck', 'kepala bor']),
+    ('TGA', 'Tangga & Akses Ketinggian', ['tangga', 'scaffolding', 'scaffold', 'steger', 'perancah']),
+    ('UKR', 'Alat Ukur & Uji', ['tespen', 'tes pen', 'test pen', 'testpen', 'multimeter', 'avometer', 'meteran',
+                                'waterpass', 'penggaris', 'jangka sorong', 'clamp meter', 'megger', 'termometer',
+                                'thermometer', 'laser distance', 'tang ampere', 'tang amper', 'alat ukur']),
+    ('MSN', 'Mesin & Alat Listrik', ['hammer drill', 'drill', 'bor', 'gerinda', 'grinder', 'jigsaw', 'circular saw',
+                                     'mesin', 'impact', 'cordless', 'heat gun', 'solder', 'kompresor', 'genset',
+                                     'router', 'planer', 'obeng listrik', 'obeng elektrik', 'obeng baterai']),
+    ('APD', 'Perlengkapan Keselamatan', ['helm', 'sarung tangan', 'kacamata', 'masker', 'safety', 'apd', 'harness',
+                                         'rompi', 'sepatu']),
+    ('KBL', 'Kabel & Perlengkapan Listrik', ['kabel', 'roll', 'stop kontak', 'terminal', 'colokan', 'lampu', 'senter',
+                                             'headlamp', 'baterai', 'charger', 'extension']),
+    ('TGN', 'Peralatan Tangan', ['obeng', 'tang', 'kunci', 'palu', 'martil', 'gergaji', 'cutter', 'kikir', 'pahat',
+                                 'tatah', 'ragum', 'linggis', 'catut', 'sekop', 'cangkul', 'gunting', 'kapak',
+                                 'parang', 'golok']),
+    ('TKR', 'Tikar, Karpet & Alas', ['tikar', 'karpet', 'terpal', 'alas', 'sajadah', 'lesehan', 'kasur', 'matras']),
+    ('MKN', 'Piring, Gelas & Peralatan Makan', ['piring', 'gelas', 'sendok', 'garpu', 'mangkok', 'cangkir', 'nampan',
+                                                'baki', 'toples', 'sloki', 'cawan', 'mug']),
+    ('DPR', 'Dapur & Memasak', ['panci', 'wajan', 'kompor', 'dandang', 'centong', 'spatula', 'pisau', 'talenan',
+                                'rice cooker', 'magic com', 'termos', 'baskom', 'ketel', 'teko', 'serok', 'saringan',
+                                'parutan', 'dispenser', 'galon', 'tabung gas', 'regulator', 'blender', 'oven',
+                                'kukusan', 'langseng']),
+    ('ACR', 'Perlengkapan Acara', ['tenda', 'terop', 'kursi', 'meja', 'speaker', 'pengeras suara', 'toa', 'mic',
+                                   'mikrofon', 'sound system', 'amplifier', 'proyektor']),
+]
+FALLBACK_CAT = 'LNN'
+CAT_LABELS = {k: v for k, v, _ in CATEGORIES}
+CAT_LABELS[FALLBACK_CAT] = 'Lainnya'
+_CAT_RULES = [(k, _re.compile(r'(?<![a-z0-9])(?:' + '|'.join(_re.escape(w) for w in words) + r')(?![a-z0-9])'))
+              for k, _, words in CATEGORIES]
+
+
+def _norm(text):
+    return ' '.join(_re.sub(r'[^a-z0-9]+', ' ', (text or '').lower()).split())
+
+
+def detect_category(name, spec=''):
+    """Tebak kategori dari nama. Jika nama tidak cocok, coba spesifikasi. Jika tetap tidak, 'LNN'."""
+    for text in (_norm(name), _norm(spec)):
+        if not text:
+            continue
+        for key, rx in _CAT_RULES:
+            if rx.search(text):
+                return key
+    return FALLBACK_CAT
+
 
 app = FastAPI(title='ZLINK Inventory', docs_url=None, redoc_url=None)
 app.add_middleware(SessionMiddleware, secret_key=KEY.read_text().strip(), same_site='lax',
@@ -53,20 +106,23 @@ def db():
 with db() as c:
     c.executescript('''
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, brand TEXT, spec TEXT, location TEXT, photo TEXT, owner_type TEXT NOT NULL DEFAULT 'pribadi', qty INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, brand TEXT, spec TEXT, location TEXT, photo TEXT, owner_type TEXT NOT NULL DEFAULT 'pribadi', qty INTEGER NOT NULL DEFAULT 1, category TEXT, buy_date TEXT, price INTEGER);
     CREATE TABLE IF NOT EXISTS loans(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id), user_id INTEGER NOT NULL REFERENCES users(id), start TEXT, due TEXT, location TEXT, status TEXT, returned TEXT, borrower TEXT, qty INTEGER NOT NULL DEFAULT 1, note TEXT, lost INTEGER NOT NULL DEFAULT 0);
     DROP INDEX IF EXISTS active_loan;
     ''')
-    # migrasi aman untuk database versi lama (hanya menambah kolom)
+    # migrasi aman untuk database versi lama (hanya menambah kolom, tidak menghapus data)
     have = {row[1] for row in c.execute('PRAGMA table_info(items)')}
-    if 'owner_type' not in have:
-        c.execute("ALTER TABLE items ADD COLUMN owner_type TEXT NOT NULL DEFAULT 'pribadi'")
-    if 'qty' not in have:
-        c.execute('ALTER TABLE items ADD COLUMN qty INTEGER NOT NULL DEFAULT 1')
+    for col, ddl in (('owner_type', "TEXT NOT NULL DEFAULT 'pribadi'"), ('qty', 'INTEGER NOT NULL DEFAULT 1'),
+                     ('category', 'TEXT'), ('buy_date', 'TEXT'), ('price', 'INTEGER')):
+        if col not in have:
+            c.execute('ALTER TABLE items ADD COLUMN ' + col + ' ' + ddl)
     have = {row[1] for row in c.execute('PRAGMA table_info(loans)')}
     for col, ddl in (('borrower', 'TEXT'), ('qty', 'INTEGER NOT NULL DEFAULT 1'), ('note', 'TEXT'), ('lost', 'INTEGER NOT NULL DEFAULT 0')):
         if col not in have:
             c.execute('ALTER TABLE loans ADD COLUMN ' + col + ' ' + ddl)
+    # barang lama: isi kategori otomatis. Kode lama TIDAK diubah.
+    for row in c.execute("SELECT id,name,spec FROM items WHERE category IS NULL OR category=''").fetchall():
+        c.execute('UPDATE items SET category=? WHERE id=?', (detect_category(row['name'], row['spec']), row['id']))
 
 
 # ---------------------------------------------------------------- util
@@ -145,8 +201,65 @@ def parse_dates(start, due):
     return a.isoformat(), b.isoformat()
 
 
+def parse_buy_date(v):
+    """Tanggal beli: opsional. Kosong = tidak diketahui."""
+    v = (v or '').strip()
+    if not v:
+        return None
+    try:
+        d = datetime.date.fromisoformat(v)
+    except ValueError:
+        raise HTTPException(400, 'Tanggal pembelian tidak valid')
+    if d > datetime.date.today():
+        raise HTTPException(400, 'Tanggal pembelian tidak boleh di masa depan')
+    if d.year < 1950:
+        raise HTTPException(400, 'Tanggal pembelian tidak valid')
+    return d.isoformat()
+
+
+def parse_price(v):
+    """Harga: opsional. Menerima 1500000, 1.500.000, Rp 1.500.000, 1.500.000,00."""
+    s = (v or '').strip()
+    if not s:
+        return None
+    s = _re.sub(r'^[Rr][Pp]\.?\s*', '', s)
+    s = _re.sub(r'[,.]\d{1,2}$', '', s)
+    s = _re.sub(r'[\s.,]', '', s)
+    if not s.isdigit():
+        raise HTTPException(400, 'Harga hanya boleh berisi angka')
+    n = int(s)
+    if n > 10000000000:
+        raise HTTPException(400, 'Harga terlalu besar')
+    return n
+
+
+def rupiah(n):
+    return 'Rp ' + format(int(n), ',').replace(',', '.')
+
+
 def clean(v, limit=120):
     return (v or '').strip()[:limit]
+
+
+def next_code(c, owner_type, cat):
+    """Kode berikutnya: ZL-MSN-001. Dipanggil di dalam transaksi BEGIN IMMEDIATE."""
+    prefix = CODE_PREFIX[owner_type] + '-' + cat + '-'
+    rx = _re.compile(_re.escape(prefix) + r'(\d+)')
+    top = 0
+    for row in c.execute('SELECT code FROM items WHERE code LIKE ?', (prefix + '%',)):
+        m = rx.fullmatch(row['code'])
+        if m:
+            top = max(top, int(m.group(1)))
+    return prefix + '%03d' % (top + 1)
+
+
+def insert_item(c, name, brand, location, spec, owner_type, qty, cat, buy_date, price):
+    c.execute('BEGIN IMMEDIATE')
+    code = next_code(c, owner_type, cat)
+    iid = c.execute('INSERT INTO items(code,name,brand,location,spec,owner_type,qty,category,buy_date,price) '
+                    'VALUES(?,?,?,?,?,?,?,?,?,?)',
+                    (code, name, brand, location, spec, owner_type, qty, cat, buy_date, price)).lastrowid
+    return iid, code
 
 
 # ---------------------------------------------------------------- html
@@ -176,7 +289,7 @@ def form(r, path, fields, button='Simpan', upload=False):
             + fields + '<button type="submit">' + esc(button) + '</button></form>')
 
 
-CSS = '''body{font:15px system-ui;background:#f1f5f9;color:#17304c;margin:0}header{background:#153e69;color:white;padding:18px}header a{color:white;margin-right:12px}main{max-width:950px;margin:20px auto;padding:15px}.card{background:white;border-radius:12px;padding:18px;margin:12px 0;box-shadow:0 2px 10px #0001}input,textarea,select{display:block;width:100%;box-sizing:border-box;padding:10px;margin:6px 0 14px;border:1px solid #ccd5df;border-radius:7px}button,.btn{background:#17659d;color:white;border:0;padding:10px 14px;border-radius:7px;cursor:pointer;display:inline-block;text-decoration:none;margin:4px}.btn.alt{background:#6b8097}label{display:block;font-weight:600}a{color:#17659d}img{max-width:250px;max-height:200px;object-fit:contain}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}.scroll{overflow:auto}nav form{display:inline}.tag{display:inline-block;background:#e3edf7;border-radius:20px;padding:2px 10px;font-size:13px}.late{display:inline-block;background:#fde2e2;color:#a11;border-radius:20px;padding:2px 10px;font-size:13px;font-weight:700}.muted{color:#566b82;margin:4px 0}details{margin-top:12px}summary{cursor:pointer;font-weight:600}'''
+CSS = '''body{font:15px system-ui;background:#f1f5f9;color:#17304c;margin:0}header{background:#153e69;color:white;padding:18px}header a{color:white;margin-right:12px}main{max-width:950px;margin:20px auto;padding:15px}.card{background:white;border-radius:12px;padding:18px;margin:12px 0;box-shadow:0 2px 10px #0001}input,textarea,select{display:block;width:100%;box-sizing:border-box;padding:10px;margin:6px 0 14px;border:1px solid #ccd5df;border-radius:7px}button,.btn{background:#17659d;color:white;border:0;padding:10px 14px;border-radius:7px;cursor:pointer;display:inline-block;text-decoration:none;margin:4px}.btn.alt{background:#6b8097}label{display:block;font-weight:600}a{color:#17659d}img{max-width:250px;max-height:200px;object-fit:contain}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}.scroll{overflow:auto}nav form{display:inline}.tag{display:inline-block;background:#e3edf7;border-radius:20px;padding:2px 10px;font-size:13px}.late{display:inline-block;background:#fde2e2;color:#a11;border-radius:20px;padding:2px 10px;font-size:13px;font-weight:700}.muted{color:#566b82;margin:4px 0}details{margin-top:12px}summary{cursor:pointer;font-weight:600}.code{font-family:ui-monospace,Consolas,monospace;background:#eef3f8;border-radius:6px;padding:2px 8px}'''
 
 
 def page(r, title, content):
@@ -247,6 +360,10 @@ def is_late(status, due, today):
     return status in ('approved', 'return_requested') and bool(due) and due < today
 
 
+def cat_tag(key):
+    return '<span class="tag">' + esc(CAT_LABELS.get(key, CAT_LABELS[FALLBACK_CAT])) + '</span>'
+
+
 @app.get('/')
 def home(r: Request, jenis: str = '', q: str = ''):
     with db() as c:
@@ -265,8 +382,13 @@ def home(r: Request, jenis: str = '', q: str = ''):
         params.append(jenis)
     q = clean(q, 80)
     if q:
-        sql += ' AND (i.name LIKE ? OR i.code LIKE ? OR i.location LIKE ? OR i.brand LIKE ?)'
+        hits = [k for k, label in CAT_LABELS.items() if q.lower() in label.lower() or q.lower() == k.lower()]
+        cond = 'i.name LIKE ? OR i.code LIKE ? OR i.location LIKE ? OR i.brand LIKE ?'
         params += ['%' + q + '%'] * 4
+        if hits:
+            cond += ' OR i.category IN (' + ','.join('?' * len(hits)) + ')'
+            params += hits
+        sql += ' AND (' + cond + ')'
     sql += ' ORDER BY i.id DESC'
     holders = {}
     with db() as c:
@@ -275,10 +397,10 @@ def home(r: Request, jenis: str = '', q: str = ''):
             for h in c.execute('SELECT l.item_id,l.qty,l.status,l.due,l.location,COALESCE(l.borrower,u.username) AS who '
                                'FROM loans l JOIN users u ON u.id=l.user_id WHERE l.status IN ' + ACTIVE_SQL + ' ORDER BY l.id'):
                 holders.setdefault(h['item_id'], []).append(h)
-    tabs = ('<p><a class="btn' + '' + '" href="/">Semua</a>'
+    tabs = ('<p><a class="btn" href="/">Semua</a>'
             '<a class="btn alt" href="/?jenis=pribadi">Inventory ZLINK</a>'
             '<a class="btn alt" href="/?jenis=gang">Inventory Gang</a></p>')
-    search = ('<form method="get" action="/"><input name="q" placeholder="Cari nama, kode, lokasi" value="' + esc(q) + '">'
+    search = ('<form method="get" action="/"><input name="q" placeholder="Cari nama, kode, kategori, lokasi" value="' + esc(q) + '">'
               '<input type="hidden" name="jenis" value="' + esc(jenis if jenis in OWNERS else '') + '">'
               '<button type="submit">Cari</button></form>')
     content = ('<a class="btn" href="/item/new">+ Tambah Barang</a>' if is_staff(u) else '') + tabs + search
@@ -295,8 +417,9 @@ def home(r: Request, jenis: str = '', q: str = ''):
                 line += ' <span class="late">TERLAMBAT</span>'
             hold_html += '<p class="muted">&#8627; ' + line + '</p>'
         content += ('<div class="card">' + image
-                    + '<h3>' + esc(i['name']) + ' (' + esc(i['code']) + ') <span class="tag">'
-                    + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span></h3>'
+                    + '<h3>' + esc(i['name']) + '</h3>'
+                    + '<p><span class="code">' + esc(i['code']) + '</span> <span class="tag">'
+                    + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span> ' + cat_tag(i['category']) + '</p>'
                     + brand
                     + '<p class="muted">Disimpan di: ' + esc(i['location']) + '</p>'
                     + '<p><b>Tersedia: ' + str(avail) + ' dari ' + str(i['qty']) + '</b></p>'
@@ -308,15 +431,27 @@ def home(r: Request, jenis: str = '', q: str = ''):
 
 
 def editor(r, i=None):
+    u = current_user(r)
+    admin = bool(u) and u['role'] == 'admin'
+
     def val(k, default=''):
         return i[k] if i and i[k] is not None else default
-    fields = (field('code', 'Kode barang', val('code')) + field('name', 'Nama barang', val('name'))
-              + select_field('owner_type', 'Masuk ke inventory', OWNERS, val('owner_type', 'pribadi'))
-              + num_field('qty', 'Jumlah total', val('qty', 1), 1, 100000)
+    cat_options = dict([('', 'Otomatis (disarankan)')] + list(CAT_LABELS.items()))
+    note = ('<p class="muted">Kode barang: <span class="code">' + esc(i['code']) + '</span> (dibuat otomatis, tidak berubah)</p>'
+            if i else '<p class="muted">Kode barang dibuat otomatis setelah disimpan.</p>')
+    fields = (note + field('name', 'Nama barang', val('name'))
+              + '<label>Spesifikasi / deskripsi (boleh kosong)<textarea name="spec">' + esc(val('spec')) + '</textarea></label>'
               + field('brand', 'Merek/model (boleh kosong)', val('brand'), required=False)
-              + field('location', 'Lokasi simpan', val('location'))
-              + '<label>Spesifikasi<textarea name="spec">' + esc(val('spec')) + '</textarea></label>'
-              + '<label>Foto (maks 2 MB)<input type="file" name="photo" accept="image/jpeg,image/png,image/webp"></label>')
+              + select_field('owner_type', 'Masuk ke inventory', OWNERS, val('owner_type', 'pribadi'))
+              + select_field('category', 'Kategori', cat_options, val('category', ''))
+              + num_field('qty', 'Jumlah', val('qty', 1), 1, 100000)
+              + field('location', 'Lokasi simpan (boleh kosong)', '' if val('location') == 'Belum diisi' else val('location'), required=False))
+    if admin:
+        price_val = rupiah(i['price'])[3:] if i and i['price'] is not None else ''
+        fields += (field('buy_date', 'Tanggal pembelian (boleh kosong)', val('buy_date'), 'date', required=False)
+                   + '<label>Harga beli, Rupiah (boleh kosong)<input name="price" type="text" inputmode="numeric" '
+                     'placeholder="contoh: 1.500.000" value="' + esc(price_val) + '"></label>')
+    fields += '<label>Foto (maks 2 MB)<input type="file" name="photo" accept="image/jpeg,image/png,image/webp"></label>'
     action = '/item/' + str(i['id']) + '/save' if i else '/item/save'
     return page(r, 'Form Barang', form(r, action, fields, 'Simpan', True))
 
@@ -337,15 +472,25 @@ def edit_item(r: Request, item_id: int):
     return editor(r, i)
 
 
-async def save_item(r, csrf_value, code, name, brand, location, spec, photo, owner_type, qty, iid=None):
-    require(r, staff=True)
+async def save_item(r, csrf_value, name, brand, location, spec, photo, owner_type, qty, category, buy_date, price, iid=None):
+    u = require(r, staff=True)
     check_csrf(r, csrf_value)
-    code, name, location = clean(code, 60), clean(name), clean(location)
-    if not code or not name or not location:
-        raise HTTPException(400, 'Kode, nama, dan lokasi wajib diisi')
+    is_admin = u['role'] == 'admin'
+    name, brand = clean(name), clean(brand)
+    location = clean(location) or 'Belum diisi'
+    spec = (spec or '').strip()[:1000]
+    if not name:
+        raise HTTPException(400, 'Nama barang wajib diisi')
     if owner_type not in OWNERS:
         raise HTTPException(400, 'Pilihan inventory tidak valid')
+    category = (category or '').strip()
+    if category and category not in CAT_LABELS:
+        raise HTTPException(400, 'Kategori tidak valid')
+    cat = category or detect_category(name, spec)
     qty = parse_int(qty, 1, 100000, 'Jumlah')
+    # tanggal & harga hanya diproses untuk admin; tim tidak bisa mengisi atau mengubahnya
+    bd = parse_buy_date(buy_date) if is_admin else None
+    pr = parse_price(price) if is_admin else None
     filename = None
     if photo and photo.filename:
         raw = await photo.read(2097153)
@@ -362,37 +507,40 @@ async def save_item(r, csrf_value, code, name, brand, location, spec, photo, own
         filename = secrets.token_hex(16) + ext
         (DATA / 'photos' / filename).write_bytes(raw)
     with db() as c:
-        try:
-            if iid is not None:
-                if not c.execute('SELECT id FROM items WHERE id=?', (iid,)).fetchone():
-                    raise HTTPException(404)
-                held = c.execute('SELECT COALESCE(SUM(qty),0) FROM loans WHERE item_id=? AND status IN ' + ACTIVE_SQL, (iid,)).fetchone()[0]
-                if qty < held:
-                    raise HTTPException(409, 'Jumlah total tidak boleh di bawah jumlah yang sedang dipinjam (' + str(held) + ')')
-                c.execute('UPDATE items SET code=?,name=?,brand=?,location=?,spec=?,owner_type=?,qty=? WHERE id=?',
-                          (code, name, clean(brand), location, spec, owner_type, qty, iid))
-            else:
-                iid = c.execute('INSERT INTO items(code,name,brand,location,spec,owner_type,qty) VALUES(?,?,?,?,?,?,?)',
-                                (code, name, clean(brand), location, spec, owner_type, qty)).lastrowid
-            if filename:
-                c.execute('UPDATE items SET photo=? WHERE id=?', (filename, iid))
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, 'Kode barang sudah digunakan')
+        if iid is not None:
+            if not c.execute('SELECT id FROM items WHERE id=?', (iid,)).fetchone():
+                raise HTTPException(404)
+            held = c.execute('SELECT COALESCE(SUM(qty),0) FROM loans WHERE item_id=? AND status IN ' + ACTIVE_SQL, (iid,)).fetchone()[0]
+            if qty < held:
+                raise HTTPException(409, 'Jumlah total tidak boleh di bawah jumlah yang sedang dipinjam (' + str(held) + ')')
+            c.execute('UPDATE items SET name=?,brand=?,location=?,spec=?,owner_type=?,qty=?,category=? WHERE id=?',
+                      (name, brand, location, spec, owner_type, qty, cat, iid))
+            if is_admin:
+                c.execute('UPDATE items SET buy_date=?,price=? WHERE id=?', (bd, pr, iid))
+        else:
+            try:
+                iid, _code = insert_item(c, name, brand, location, spec, owner_type, qty, cat, bd, pr)
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, 'Kode barang bentrok, coba simpan ulang')
+        if filename:
+            c.execute('UPDATE items SET photo=? WHERE id=?', (filename, iid))
     return go('/item/' + str(iid))
 
 
 @app.post('/item/save')
-async def create_item(r: Request, csrf_value: str = Form(..., alias='csrf'), code: str = Form(...), name: str = Form(...),
-                      brand: str = Form(''), location: str = Form(...), spec: str = Form(''),
-                      owner_type: str = Form('pribadi'), qty: str = Form('1'), photo: UploadFile = File(None)):
-    return await save_item(r, csrf_value, code, name, brand, location, spec, photo, owner_type, qty)
+async def create_item(r: Request, csrf_value: str = Form(..., alias='csrf'), name: str = Form(...),
+                      brand: str = Form(''), location: str = Form(''), spec: str = Form(''),
+                      owner_type: str = Form('pribadi'), qty: str = Form('1'), category: str = Form(''),
+                      buy_date: str = Form(''), price: str = Form(''), photo: UploadFile = File(None)):
+    return await save_item(r, csrf_value, name, brand, location, spec, photo, owner_type, qty, category, buy_date, price)
 
 
 @app.post('/item/{item_id}/save')
-async def update_item(r: Request, item_id: int, csrf_value: str = Form(..., alias='csrf'), code: str = Form(...), name: str = Form(...),
-                      brand: str = Form(''), location: str = Form(...), spec: str = Form(''),
-                      owner_type: str = Form('pribadi'), qty: str = Form('1'), photo: UploadFile = File(None)):
-    return await save_item(r, csrf_value, code, name, brand, location, spec, photo, owner_type, qty, item_id)
+async def update_item(r: Request, item_id: int, csrf_value: str = Form(..., alias='csrf'), name: str = Form(...),
+                      brand: str = Form(''), location: str = Form(''), spec: str = Form(''),
+                      owner_type: str = Form('pribadi'), qty: str = Form('1'), category: str = Form(''),
+                      buy_date: str = Form(''), price: str = Form(''), photo: UploadFile = File(None)):
+    return await save_item(r, csrf_value, name, brand, location, spec, photo, owner_type, qty, category, buy_date, price, item_id)
 
 
 @app.get('/photo/{item_id}')
@@ -463,11 +611,15 @@ def detail(r: Request, item_id: int):
     held = sum(l['qty'] for l in rows if l['status'] in ACTIVE)
     avail = i['qty'] - held
     image = '<img src="/photo/' + str(item_id) + '">' if i['photo'] else ''
-    content = ('<div class="card">' + image + '<h2>' + esc(i['name']) + ' (' + esc(i['code']) + ') <span class="tag">'
-               + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span></h2>'
+    content = ('<div class="card">' + image + '<h2>' + esc(i['name']) + '</h2>'
+               + '<p><b>Kode:</b> <span class="code">' + esc(i['code']) + '</span> <span class="tag">'
+               + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span> ' + cat_tag(i['category']) + '</p>'
                + '<p>Merek: ' + esc(i['brand']) + '</p><p>Spesifikasi: ' + esc(i['spec']) + '</p>'
                + '<p>Disimpan di: ' + esc(i['location']) + '</p>'
                + '<p><b>Tersedia: ' + str(avail) + ' dari ' + str(i['qty']) + '</b></p>')
+    if u['role'] == 'admin':
+        content += ('<p class="muted">Tanggal beli: ' + (esc(i['buy_date']) if i['buy_date'] else 'belum diisi')
+                    + ' | Harga beli: ' + (rupiah(i['price']) if i['price'] is not None else 'belum diisi') + '</p>')
     if is_staff(u):
         content += '<a class="btn" href="/item/' + str(item_id) + '/edit">Edit barang</a>'
     if avail > 0:
@@ -562,7 +714,8 @@ def loans(r: Request):
                 st += ' <span class="late">TERLAMBAT</span>'
             if l['lost']:
                 st += ' (hilang/rusak ' + str(l['lost']) + ')'
-            out += ('<tr><td><a href="/item/' + str(l['item_id']) + '">' + esc(l['name']) + '</a></td><td>' + esc(l['who'])
+            out += ('<tr><td><a href="/item/' + str(l['item_id']) + '">' + esc(l['name']) + '</a><br><span class="muted">'
+                    + esc(l['code']) + '</span></td><td>' + esc(l['who'])
                     + '</td><td>' + esc(l['location']) + '</td><td>' + str(l['qty']) + '</td><td>' + esc(l['start'])
                     + '</td><td>' + esc(l['due']) + '</td><td>' + st + '</td><td>' + loan_actions(r, u, l) + '</td></tr>')
         return out + '</table></div>'
