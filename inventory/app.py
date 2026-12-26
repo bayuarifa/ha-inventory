@@ -921,6 +921,7 @@ def loans(r: Request):
 
 
 @app.post('/loan/{loan_id}/{action}')
+@app.post('/loan/{loan_id}/{action}')
 def loan_action(r: Request, loan_id: int, action: str, csrf_value: str = Form(..., alias='csrf'),
                 lost: str = Form('0'), note: str = Form('')):
     u = require(r)
@@ -948,4 +949,100 @@ def loan_action(r: Request, loan_id: int, action: str, csrf_value: str = Form(..
         if new == 'returned':
             extra = clean(note, 200)
             merged = (l['note'] + ' | ' if l['note'] else '') + 'Kembali: ' + extra if extra else l['note']
-            c.
+            c.execute('UPDATE loans SET status=?,returned=?,lost=?,note=? WHERE id=?',
+                      (new, datetime.date.today().isoformat(), n_lost, merged, loan_id))
+            if n_lost:
+                c.execute('UPDATE items SET qty=qty-? WHERE id=?', (n_lost, l['item_id']))
+        else:
+            c.execute('UPDATE loans SET status=? WHERE id=?', (new, loan_id))
+    return go('/loans')
+
+
+# ---------------------------------------------------------------- pengguna
+@app.get('/users')
+def users(r: Request):
+    me = require(r, admin=True)
+    with db() as c:
+        rows = c.execute('SELECT id,username,role FROM users ORDER BY id').fetchall()
+    fields = (field('username', 'Username baru') + field('password', 'Password minimal 8 karakter', kind='password')
+              + select_field('role', 'Hak akses', ROLES, 'borrower'))
+    content = '<div class="card"><h3>Tambah pengguna</h3>' + form(r, '/users', fields, 'Tambah pengguna') + '</div><h3>Daftar pengguna</h3>'
+    for x in rows:
+        tag = '<span class="tag">' + esc(ROLES.get(x['role'], x['role'])) + '</span>'
+        if x['id'] == me['id']:
+            content += '<div class="card">' + esc(x['username']) + ' ' + tag + ' (akun Anda)</div>'
+        else:
+            content += ('<div class="card">' + esc(x['username']) + ' ' + tag
+                        + form(r, '/users/' + str(x['id']) + '/role', select_field('role', 'Hak akses', ROLES, x['role']), 'Ubah hak akses') + '</div>')
+    return page(r, 'Pengguna', content)
+
+
+@app.post('/users')
+def add_user(r: Request, username: str = Form(...), password: str = Form(...), role: str = Form(...), csrf_value: str = Form(..., alias='csrf')):
+    require(r, admin=True)
+    check_csrf(r, csrf_value)
+    if len(username.strip()) < 3 or len(password) < 8 or role not in ROLES:
+        raise HTTPException(400, 'Data pengguna tidak valid')
+    with db() as c:
+        try:
+            c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', (username.strip(), hash_password(password), role))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, 'Username sudah digunakan')
+    return go('/users')
+
+
+@app.post('/users/{user_id}/role')
+def change_role(r: Request, user_id: int, role: str = Form(...), csrf_value: str = Form(..., alias='csrf')):
+    me = require(r, admin=True)
+    check_csrf(r, csrf_value)
+    if role not in ROLES:
+        raise HTTPException(400, 'Hak akses tidak valid')
+    if user_id == me['id']:
+        raise HTTPException(400, 'Hak akses akun sendiri tidak bisa diubah')
+    with db() as c:
+        if not c.execute('SELECT id FROM users WHERE id=?', (user_id,)).fetchone():
+            raise HTTPException(404)
+        c.execute('UPDATE users SET role=? WHERE id=?', (role, user_id))
+    return go('/users')
+
+
+# ===== ZLINK - Home Assistant Ingress compatibility =====
+_INGRESS_RE = _re.compile(r"/api/hassio_ingress/[A-Za-z0-9_-]+")
+_ATTR_RE = _re.compile(r'(href|src|action)="/(?!/)')
+
+
+@app.middleware("http")
+async def ingress_path_fix(request, call_next):
+    response = await call_next(request)
+
+    # HA 2026.12+ mengirim X-Forwarded-Prefix; X-Ingress-Path (lama) cukup sebagai cadangan.
+    prefix = (request.headers.get("x-forwarded-prefix") or request.headers.get("x-ingress-path") or "").rstrip("/")
+    if not _INGRESS_RE.fullmatch(prefix):
+        return response
+
+    headers = dict(response.headers)
+    raw_cookies = response.headers.getlist("set-cookie")
+
+    loc = headers.get("location", "")
+    if loc.startswith("/") and not loc.startswith("//"):
+        headers["location"] = prefix + loc
+
+    if "text/html" in headers.get("content-type", ""):
+        body = b""
+        async for chunk in response.body_iterator:
+            body += chunk
+        text = body.decode("utf-8")
+        text = _ATTR_RE.sub(lambda m: m.group(1) + '="' + prefix + '/', text)
+        body = text.encode("utf-8")
+        for k in ("content-length", "set-cookie"):
+            headers.pop(k, None)
+        new = _Response(content=body, status_code=response.status_code,
+                        headers=headers, media_type=None)
+        for ck in raw_cookies:
+            new.headers.append("set-cookie", ck)
+        return new
+
+    if "location" in headers:
+        response.headers["location"] = headers["location"]
+    return response
+# ===== END ZLINK INGRESS =====
