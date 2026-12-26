@@ -1,0 +1,20 @@
+name: "ZLINK Inventory"
+version: "0.1.0"
+slug: "inventory"
+description: "Inventory Management System ZLINK"
+url: "https://github.com/bayuarifa/ha-inventory"
+
+arch:
+  - amd64
+
+startup: application
+boot: manual
+init: false
+
+ports:
+  8000/tcp: 8088
+
+ports_description:
+  8000/tcp: "ZLINK Inventory Web Interface"
+
+webui: "http://[HOST]:[PORT:8000]"
