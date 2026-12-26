@@ -2,16 +2,18 @@ import os, sqlite3, secrets, hashlib, hmac, html, datetime
 import re as _re
 from pathlib import Path
 from contextlib import contextmanager
+from urllib.parse import urlencode
 from fastapi import FastAPI, Request, Form, UploadFile, File, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import Response as _Response
 
-# ZLINK INVENTORY v0.4.0
+# ZLINK INVENTORY v0.5.3
 # Peran   : admin (owner), tim (tim internal), borrower (warga)
 # Barang  : Inventory ZLINK atau Inventory Gang, dengan jumlah (qty)
 # Kode    : otomatis  <ZL|GG>-<KATEGORI>-<URUT>, contoh ZL-MSN-001
-# Kategori: ditebak otomatis dari nama barang (bisa diganti manual)
+# Tampilan: layar penuh, otomatis menyesuaikan HP, 3 mode (Besar / Kecil / Daftar),
+#           header + toolbar tetap di atas saat scroll
 
 DATA = Path(os.getenv('DATA_DIR', '/data'))
 DATA.mkdir(parents=True, exist_ok=True)
@@ -24,6 +26,7 @@ if not KEY.exists():
 ROLES = {'admin': 'Admin', 'tim': 'Tim Internal', 'borrower': 'Warga'}
 OWNERS = {'pribadi': 'Inventory ZLINK', 'gang': 'Inventory Gang'}
 CODE_PREFIX = {'pribadi': 'ZL', 'gang': 'GG'}
+VIEWS = {'besar': 'Besar', 'kecil': 'Kecil', 'daftar': 'Daftar'}
 STATUS = {
     'pending': 'Menunggu persetujuan',
     'approved': 'Dipinjam',
@@ -289,22 +292,162 @@ def form(r, path, fields, button='Simpan', upload=False):
             + fields + '<button type="submit">' + esc(button) + '</button></form>')
 
 
-CSS = '''body{font:15px system-ui;background:#f1f5f9;color:#17304c;margin:0}header{background:#153e69;color:white;padding:18px}header a{color:white;margin-right:12px}main{max-width:950px;margin:20px auto;padding:15px}.card{background:white;border-radius:12px;padding:18px;margin:12px 0;box-shadow:0 2px 10px #0001}input,textarea,select{display:block;width:100%;box-sizing:border-box;padding:10px;margin:6px 0 14px;border:1px solid #ccd5df;border-radius:7px}button,.btn{background:#17659d;color:white;border:0;padding:10px 14px;border-radius:7px;cursor:pointer;display:inline-block;text-decoration:none;margin:4px}.btn.alt{background:#6b8097}label{display:block;font-weight:600}a{color:#17659d}img{max-width:250px;max-height:200px;object-fit:contain}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}.scroll{overflow:auto}nav form{display:inline}.tag{display:inline-block;background:#e3edf7;border-radius:20px;padding:2px 10px;font-size:13px}.late{display:inline-block;background:#fde2e2;color:#a11;border-radius:20px;padding:2px 10px;font-size:13px;font-weight:700}.muted{color:#566b82;margin:4px 0}details{margin-top:12px}summary{cursor:pointer;font-weight:600}.code{font-family:ui-monospace,Consolas,monospace;background:#eef3f8;border-radius:6px;padding:2px 8px}'''
+CSS = '''
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:#f1f5f9;color:#17304c;margin:0}
+a{color:#17659d}
+img{max-width:100%}
+h1{font-size:22px;margin:4px 0 14px}
+h2{margin:0 0 8px}
+h3{margin:16px 0 8px}
+
+.stick{position:sticky;top:0;z-index:50;box-shadow:0 2px 8px #0003}
+header{background:#153e69;color:#fff;padding:8px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}
+header .brand{margin:0;font-size:18px;letter-spacing:.5px;white-space:nowrap}
+header nav{display:flex;align-items:center;gap:2px}
+header nav a{color:#fff;text-decoration:none;font-weight:600;padding:7px 11px;border-radius:8px}
+header nav a:hover{background:#ffffff26}
+header nav a.on{background:#ffffff38}
+header .right{margin-left:auto;display:flex;align-items:center;gap:8px}
+header .right form{margin:0}
+header .right button{margin:0;padding:7px 12px;background:#456b8e}
+.who{display:flex;align-items:center;gap:6px;font-weight:600}
+.who .tag{background:#dbe8f5;color:#153e69}
+
+.toolbar{background:#e8eff6;border-bottom:1px solid #cfdae6;padding:8px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.toolbar h1{font-size:18px;margin:0 6px 0 0}
+.toolbar form.search{display:flex;gap:6px;flex:1 1 220px;max-width:480px;margin:0}
+.toolbar form.search input{margin:0;padding:8px 10px}
+.toolbar .btn,.toolbar button{margin:0;padding:8px 12px}
+.seg{display:inline-flex;border:1px solid #9fb3c8;border-radius:8px;overflow:hidden;background:#fff}
+.seg a{padding:7px 12px;color:#17304c;text-decoration:none;font-weight:600;font-size:14px;border-right:1px solid #cfdae6;white-space:nowrap}
+.seg a:last-child{border-right:0}
+.seg a.on{background:#17659d;color:#fff}
+.toolbar .views{margin-left:auto}
+.short{display:none}
+
+main{padding:14px 16px 40px;margin:0 auto}
+main.wide{max-width:none}
+main.mid{max-width:1100px}
+main.narrow{max-width:760px}
+
+.card{background:#fff;border-radius:12px;padding:16px 18px;margin:12px 0;box-shadow:0 1px 6px #0001}
+input,textarea,select{display:block;width:100%;padding:10px;margin:6px 0 14px;border:1px solid #c3d0de;border-radius:7px;font:inherit;font-size:16px;background:#fff;color:inherit}
+textarea{min-height:80px}
+label{display:block;font-weight:600}
+button,.btn{background:#17659d;color:#fff;border:0;padding:10px 14px;border-radius:8px;cursor:pointer;display:inline-block;text-decoration:none;margin:4px 0;font:inherit;font-weight:600;font-size:14px}
+.btn.alt{background:#6b8097}
+.tag{display:inline-block;background:#e3edf7;color:#17304c;border-radius:20px;padding:2px 10px;font-size:12px;font-weight:600}
+.late{display:inline-block;background:#fde2e2;color:#a11;border-radius:20px;padding:2px 10px;font-size:12px;font-weight:700}
+.muted{color:#566b82;margin:3px 0;font-size:13px}
+.code{font-family:ui-monospace,Consolas,monospace;background:#eef3f8;border-radius:6px;padding:1px 7px;font-size:12px}
+details{margin-top:12px}
+summary{cursor:pointer;font-weight:600}
+
+/* ---- daftar barang: 3 mode tampilan ---- */
+.items{display:grid;gap:12px}
+.items.besar{grid-template-columns:repeat(auto-fill,minmax(240px,1fr))}
+.items.kecil{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.items.daftar{grid-template-columns:1fr;gap:6px}
+.it{background:#fff;border-radius:12px;box-shadow:0 1px 6px #0001;overflow:hidden;display:flex;flex-direction:column;min-width:0}
+.ph{display:flex;align-items:center;justify-content:center;aspect-ratio:4/3;background:#eaf0f6;font-size:64px;text-decoration:none;overflow:hidden}
+.ph img{width:100%;height:100%;object-fit:contain;max-width:none}
+.ic{font-weight:800;color:#8fa8c2;line-height:1}
+.bd{padding:10px 12px 12px;min-width:0}
+.nm{display:block;font-weight:700;color:#17304c;text-decoration:none;font-size:15px;overflow-wrap:anywhere}
+.nm:hover{text-decoration:underline}
+.meta{margin:4px 0}
+.c2{margin:6px 0}
+.c3{margin:6px 0 2px}
+.stock{font-size:14px}
+.stock.zero{color:#a11}
+.c4 .btn{margin:6px 0 0}
+.items.kecil .opt{display:none}
+.items.kecil .ph{font-size:40px}
+.items.kecil .bd{padding:8px 10px 10px}
+.items.kecil .nm{font-size:13px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.items.kecil .c3{margin:4px 0 0}
+.items.kecil .stock{font-size:12px}
+.items.daftar .it{flex-direction:row;align-items:center;border-radius:10px}
+.items.daftar .ph{width:64px;min-width:64px;aspect-ratio:1/1;font-size:30px;margin:6px 0 6px 8px;border-radius:8px}
+.items.daftar .bd{flex:1;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) minmax(0,1.2fr) auto;gap:4px 16px;align-items:center;padding:6px 12px}
+.items.daftar .c2,.items.daftar .c3{margin:0}
+.items.daftar .c4 .btn{margin:0}
+
+/* ---- halaman detail ---- */
+.detail{display:grid;grid-template-columns:minmax(0,340px) minmax(0,1fr);gap:20px;align-items:start}
+.dph{background:#eaf0f6;border-radius:10px;aspect-ratio:4/3;display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:96px}
+.dph img{width:100%;height:100%;object-fit:contain;max-width:none}
+
+/* ---- tabel peminjaman ---- */
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden}
+td,th{padding:10px;border-bottom:1px solid #e1e8ef;text-align:left;vertical-align:top}
+th{background:#eaf0f6;font-size:13px;color:#445a72}
+.scroll{overflow-x:auto}
+td.act form{display:inline-block;margin:2px 6px 2px 0}
+td.act label{font-size:13px}
+td.act input{max-width:240px;padding:6px 8px;margin:3px 0 6px}
+
+/* ---- HP / layar sempit ---- */
+@media(max-width:760px){
+ header{padding:6px 10px;gap:4px 8px}
+ header .brand{font-size:16px}
+ header.hasnav .brand{display:none}
+ header nav a{padding:7px 9px;font-size:14px}
+ header .right button{padding:7px 10px;font-size:13px}
+ .long,.who{display:none}
+ .short{display:inline}
+ .toolbar{padding:6px 10px;gap:6px}
+ .toolbar h1{display:none}
+ .toolbar form.search{order:1;flex:1 1 100%;max-width:none}
+ .toolbar .add{order:2}
+ .toolbar .tabs{order:3;flex:1}
+ .toolbar .views{order:4;margin-left:0;width:100%}
+ .seg{display:flex}
+ .seg a{flex:1;text-align:center;padding:7px 6px;font-size:13px}
+ main{padding:10px 10px 40px}
+ .detail{grid-template-columns:1fr}
+ .items.daftar .bd{grid-template-columns:minmax(0,1fr);gap:2px;padding:6px 10px}
+ .items.daftar .c2{order:3}
+ .items.daftar .tags{display:none}
+ .items.daftar .c4{display:none}
+ table.stack thead{display:none}
+ table.stack,table.stack tbody,table.stack tr,table.stack td{display:block;width:100%}
+ table.stack{background:none;border-radius:0}
+ table.stack tr{background:#fff;border-radius:12px;box-shadow:0 1px 6px #0001;margin:10px 0;padding:6px 0}
+ table.stack td{border:0;padding:5px 14px;display:flex;gap:10px;justify-content:space-between;text-align:right}
+ table.stack td::before{content:attr(data-l);font-weight:600;color:#566b82;text-align:left;flex:none}
+ table.stack td.act{display:block;text-align:left}
+ table.stack td.act::before{content:none}
+ table.stack td.act:empty{display:none}
+}
+'''
 
 
-def page(r, title, content):
+def page(r, title, content, toolbar='', width='narrow'):
     u = current_user(r)
-    nav = '<a href="/">Inventaris</a><a href="/loans">Peminjaman</a>'
+    path = r.url.path
+
+    def link(href, label, short, on):
+        return ('<a href="' + href + '"' + (' class="on"' if on else '') + '><span class="long">' + label
+                + '</span><span class="short">' + short + '</span></a>')
+    nav, right = '', ''
     if u:
+        nav = (link('/', 'Inventaris', 'Barang', path == '/' or path.startswith('/item'))
+               + link('/loans', 'Peminjaman', 'Pinjaman', path.startswith('/loans')))
         if u['role'] == 'admin':
-            nav += '<a href="/users">Pengguna</a>'
-        nav += (' ' + esc(u['username']) + ' <span class="tag">' + esc(ROLES.get(u['role'], u['role']))
-                + '</span> ' + form(r, '/logout', '', 'Keluar'))
+            nav += link('/users', 'Pengguna', 'Pengguna', path.startswith('/users'))
+        right = ('<span class="who"><span class="nm-user">' + esc(u['username']) + '</span><span class="tag">'
+                 + esc(ROLES.get(u['role'], u['role'])) + '</span></span>' + form(r, '/logout', '', 'Keluar'))
+    head = ('<header' + (' class="hasnav"' if u else '') + '><h2 class="brand">ZLINK<span class="long"> INVENTORY</span></h2><nav>' + nav
+            + '</nav><div class="right">' + right + '</div></header>')
+    title_html = '' if toolbar else '<h1>' + esc(title) + '</h1>'
     return HTMLResponse('<!doctype html><html lang="id"><head><meta charset="utf-8">'
                         '<meta name="viewport" content="width=device-width,initial-scale=1">'
                         '<title>' + esc(title) + ' - ZLINK</title><style>' + CSS + '</style></head><body>'
-                        '<header><h2>ZLINK INVENTORY</h2><nav>' + nav + '</nav></header>'
-                        '<main><h1>' + esc(title) + '</h1>' + content + '</main></body></html>')
+                        '<div class="stick">' + head + toolbar + '</div>'
+                        '<main class="' + width + '">' + title_html + content + '</main></body></html>')
 
 
 # ---------------------------------------------------------------- login
@@ -315,7 +458,7 @@ def setup(r: Request):
     if count:
         return go('/login')
     fields = field('username', 'Username admin', 'admin') + field('password', 'Password minimal 8 karakter', kind='password')
-    return page(r, 'Buat Admin Pertama', form(r, '/setup', fields, 'Buat Admin'))
+    return page(r, 'Buat Admin Pertama', '<div class="card">' + form(r, '/setup', fields, 'Buat Admin') + '</div>')
 
 
 @app.post('/setup')
@@ -332,7 +475,8 @@ def setup_post(r: Request, username: str = Form(...), password: str = Form(...),
 
 @app.get('/login')
 def login(r: Request):
-    return page(r, 'Login', form(r, '/login', field('username', 'Username') + field('password', 'Password', kind='password'), 'Masuk'))
+    fields = field('username', 'Username') + field('password', 'Password', kind='password')
+    return page(r, 'Login', '<div class="card">' + form(r, '/login', fields, 'Masuk') + '</div>')
 
 
 @app.post('/login')
@@ -360,12 +504,53 @@ def is_late(status, due, today):
     return status in ('approved', 'return_requested') and bool(due) and due < today
 
 
+def initial(name):
+    """Huruf pertama nama barang, dipakai sebagai gambar pengganti jika belum ada foto (tanpa bergantung font emoji)."""
+    name = (name or '').strip()
+    return esc(name[0].upper() if name else '?')
+
+
 def cat_tag(key):
     return '<span class="tag">' + esc(CAT_LABELS.get(key, CAT_LABELS[FALLBACK_CAT])) + '</span>'
 
 
+def home_url(**kw):
+    kw = dict((k, val) for k, val in kw.items() if val)
+    return '/' + ('?' + urlencode(kw) if kw else '')
+
+
+def item_card(i, hs, today):
+    iid = str(i['id'])
+    avail = i['qty'] - i['held']
+    late = any(is_late(h['status'], h['due'], today) for h in hs)
+    if i['photo'\]:
+        ph = '<img loading="lazy" alt="" src="/photo/' + iid + '">'
+    else:
+        ph = '<span class="ic">' + initial(i['name']) + '</span>'
+    hold_html = ''
+    for h in hs:
+        line = (esc(h['who']) + ' - ' + esc(h['location']) + ' x' + str(h['qty'])
+                + ' (' + esc(STATUS.get(h['status'], h['status'])) + ', batas ' + esc(h['due']) + ')')
+        if is_late(h['status'], h['due'], today):
+            line += ' <span class="late">TERLAMBAT</span>'
+        hold_html += '<div class="muted">&#8627; ' + line + '</div>'
+    brand = '<div class="muted">Merek: ' + esc(i['brand']) + '</div>' if i['brand'] else ''
+    stock = ('<b class="stock' + (' zero' if avail <= 0 else '') + '">Tersedia: ' + str(avail)
+             + ' dari ' + str(i['qty']) + '</b>' + (' <span class="late">TERLAMBAT</span>' if late else ''))
+    return ('<div class="it"><a class="ph" href="/item/' + iid + '" aria-label="' + esc(i['name']) + '">' + ph + '</a>'
+            + '<div class="bd">'
+            + '<div class="c1"><a class="nm" href="/item/' + iid + '">' + esc(i['name']) + '</a>'
+            + '<div class="meta"><span class="code">' + esc(i['code']) + '</span></div></div>'
+            + '<div class="c2 opt"><div class="tags"><span class="tag">' + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span> '
+            + cat_tag(i['category']) + '</div>' + brand
+            + '<div class="muted">Disimpan di: ' + esc(i['location']) + '</div>' + hold_html + '</div>'
+            + '<div class="c3">' + stock + '</div>'
+            + '<div class="c4 opt"><a class="btn" href="/item/' + iid + '">Detail</a></div>'
+            + '</div></div>')
+
+
 @app.get('/')
-def home(r: Request, jenis: str = '', q: str = ''):
+def home(r: Request, jenis: str = '', q: str = '', v: str = ''):
     with db() as c:
         count = c.execute('SELECT COUNT(*) FROM users').fetchone()[0]
     if not count:
@@ -374,60 +559,61 @@ def home(r: Request, jenis: str = '', q: str = ''):
     if not u:
         return go('/login')
     today = datetime.date.today().isoformat()
-    sql = ('SELECT i.*, COALESCE((SELECT SUM(l.qty) FROM loans l WHERE l.item_id=i.id AND l.status IN '
-           + ACTIVE_SQL + '),0) AS held FROM items i WHERE 1=1')
-    params = []
-    if jenis in OWNERS:
-        sql += ' AND i.owner_type=?'
-        params.append(jenis)
+    jenis = jenis if jenis in OWNERS else ''
+    if v in VIEWS:
+        r.session['v'] = v
+    view = r.session.get('v', 'besar')
+    if view not in VIEWS:
+        view = 'besar'
     q = clean(q, 80)
-    if q:
-        hits = [k for k, label in CAT_LABELS.items() if q.lower() in label.lower() or q.lower() == k.lower()]
-        cond = 'i.name LIKE ? OR i.code LIKE ? OR i.location LIKE ? OR i.brand LIKE ?'
-        params += ['%' + q + '%'] * 4
-        if hits:
-            cond += ' OR i.category IN (' + ','.join('?' * len(hits)) + ')'
-            params += hits
-        sql += ' AND (' + cond + ')'
-    sql += ' ORDER BY i.id DESC'
+    hits = [k for k, label in CAT_LABELS.items() if q.lower() in label.lower() or q.lower() == k.lower()] if q else []
+
+    def fetch(c, with_cat):
+        sql = ('SELECT i.*, COALESCE((SELECT SUM(l.qty) FROM loans l WHERE l.item_id=i.id AND l.status IN '
+               + ACTIVE_SQL + '),0) AS held FROM items i WHERE 1=1')
+        params = []
+        if jenis:
+            sql += ' AND i.owner_type=?'
+            params.append(jenis)
+        if q:
+            cond = 'i.name LIKE ? OR i.code LIKE ? OR i.location LIKE ? OR i.brand LIKE ?'
+            params += ['%' + q + '%'] * 4
+            if with_cat:
+                cond += ' OR i.category IN (' + ','.join('?' * len(hits)) + ')'
+                params += hits
+            sql += ' AND (' + cond + ')'
+        return c.execute(sql + ' ORDER BY i.id DESC', params).fetchall()
     holders = {}
     with db() as c:
-        rows = c.execute(sql, params).fetchall()
+        rows = fetch(c, False)
+        if not rows and hits:          # kategori hanya cadangan: "piring" cukup mencari nama, "dapur" mencari kategori
+            rows = fetch(c, True)
         if is_staff(u):
             for h in c.execute('SELECT l.item_id,l.qty,l.status,l.due,l.location,COALESCE(l.borrower,u.username) AS who '
                                'FROM loans l JOIN users u ON u.id=l.user_id WHERE l.status IN ' + ACTIVE_SQL + ' ORDER BY l.id'):
                 holders.setdefault(h['item_id'], []).append(h)
-    tabs = ('<p><a class="btn" href="/">Semua</a>'
-            '<a class="btn alt" href="/?jenis=pribadi">Inventory ZLINK</a>'
-            '<a class="btn alt" href="/?jenis=gang">Inventory Gang</a></p>')
-    search = ('<form method="get" action="/"><input name="q" placeholder="Cari nama, kode, kategori, lokasi" value="' + esc(q) + '">'
-              '<input type="hidden" name="jenis" value="' + esc(jenis if jenis in OWNERS else '') + '">'
-              '<button type="submit">Cari</button></form>')
-    content = ('<a class="btn" href="/item/new">+ Tambah Barang</a>' if is_staff(u) else '') + tabs + search
-    for i in rows:
-        iid = i['id']
-        avail = i['qty'] - i['held']
-        image = '<img src="/photo/' + str(iid) + '">' if i['photo'] else ''
-        brand = '<p class="muted">Merek: ' + esc(i['brand']) + '</p>' if i['brand'] else ''
-        hold_html = ''
-        for h in holders.get(iid, []):
-            line = (esc(h['who']) + ' - ' + esc(h['location']) + ' x' + str(h['qty'])
-                    + ' (' + esc(STATUS.get(h['status'], h['status'])) + ', batas ' + esc(h['due']) + ')')
-            if is_late(h['status'], h['due'], today):
-                line += ' <span class="late">TERLAMBAT</span>'
-            hold_html += '<p class="muted">&#8627; ' + line + '</p>'
-        content += ('<div class="card">' + image
-                    + '<h3>' + esc(i['name']) + '</h3>'
-                    + '<p><span class="code">' + esc(i['code']) + '</span> <span class="tag">'
-                    + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span> ' + cat_tag(i['category']) + '</p>'
-                    + brand
-                    + '<p class="muted">Disimpan di: ' + esc(i['location']) + '</p>'
-                    + '<p><b>Tersedia: ' + str(avail) + ' dari ' + str(i['qty']) + '</b></p>'
-                    + hold_html
-                    + '<a class="btn" href="/item/' + str(iid) + '">Detail</a></div>')
-    if not rows:
+
+    def tab(label, key):
+        on = ' class="on"' if key == jenis else ''
+        return '<a href="' + esc(home_url(jenis=key, q=q)) + '"' + on + '>' + label + '</a>'
+
+    def vtab(key):
+        on = ' class="on"' if key == view else ''
+        return '<a href="' + esc(home_url(v=key, jenis=jenis, q=q)) + '"' + on + '>' + esc(VIEWS[key]) + '</a>'
+    toolbar = ('<div class="toolbar"><h1>Daftar Inventaris</h1>'
+               + ('<a class="btn add" href="/item/new">+ Tambah<span class="long"> Barang</span></a>' if is_staff(u) else '')
+               + '<div class="seg tabs">' + tab('Semua', '') + tab('<span class="long">Inventory </span>ZLINK', 'pribadi')
+               + tab('<span class="long">Inventory </span>Gang', 'gang') + '</div>'
+               + '<form class="search" method="get" action="/"><input type="search" name="q" placeholder="Cari nama, kode, kategori, lokasi" value="' + esc(q) + '">'
+               + ('<input type="hidden" name="jenis" value="' + esc(jenis) + '">' if jenis else '')
+               + '<button type="submit">Cari</button></form>'
+               + '<div class="seg views">' + ''.join(vtab(k) for k in VIEWS) + '</div></div>')
+    content = '<p class="muted">' + str(len(rows)) + ' barang' + (' - hasil pencarian "' + esc(q) + '"' if q else '') + '</p>'
+    if rows:
+        content += '<div class="items ' + view + '">' + ''.join(item_card(i, holders.get(i['id'], []), today) for i in rows) + '</div>'
+    else:
         content += '<div class="card">Belum ada barang yang cocok.</div>'
-    return page(r, 'Daftar Inventaris', content)
+    return page(r, 'Daftar Inventaris', content, toolbar=toolbar, width='wide')
 
 
 def editor(r, i=None):
@@ -453,7 +639,7 @@ def editor(r, i=None):
                      'placeholder="contoh: 1.500.000" value="' + esc(price_val) + '"></label>')
     fields += '<label>Foto (maks 2 MB)<input type="file" name="photo" accept="image/jpeg,image/png,image/webp"></label>'
     action = '/item/' + str(i['id']) + '/save' if i else '/item/save'
-    return page(r, 'Form Barang', form(r, action, fields, 'Simpan', True))
+    return page(r, 'Form Barang', '<div class="card">' + form(r, action, fields, 'Simpan', True) + '</div>')
 
 
 @app.get('/item/new')
@@ -548,7 +734,7 @@ def photo(r: Request, item_id: int):
     require(r)
     with db() as c:
         i = c.execute('SELECT photo FROM items WHERE id=?', (item_id,)).fetchone()
-    if not i or not i['photo']:
+    if not i or not i['photo'\]:
         raise HTTPException(404)
     path = DATA / 'photos' / Path(i['photo']).name
     if not path.exists():
@@ -610,35 +796,40 @@ def detail(r: Request, item_id: int):
         raise HTTPException(404)
     held = sum(l['qty'] for l in rows if l['status'] in ACTIVE)
     avail = i['qty'] - held
-    image = '<img src="/photo/' + str(item_id) + '">' if i['photo'] else ''
-    content = ('<div class="card">' + image + '<h2>' + esc(i['name']) + '</h2>'
-               + '<p><b>Kode:</b> <span class="code">' + esc(i['code']) + '</span> <span class="tag">'
-               + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span> ' + cat_tag(i['category']) + '</p>'
-               + '<p>Merek: ' + esc(i['brand']) + '</p><p>Spesifikasi: ' + esc(i['spec']) + '</p>'
-               + '<p>Disimpan di: ' + esc(i['location']) + '</p>'
-               + '<p><b>Tersedia: ' + str(avail) + ' dari ' + str(i['qty']) + '</b></p>')
+    if i['photo'\]:
+        dph = '<img alt="' + esc(i['name']) + '" src="/photo/' + str(item_id) + '">'
+    else:
+        dph = '<span class="ic">' + initial(i['name']) + '</span>'
+    info = ('<h2>' + esc(i['name']) + '</h2>'
+            + '<p><span class="code">' + esc(i['code']) + '</span> <span class="tag">'
+            + esc(OWNERS.get(i['owner_type'], i['owner_type'])) + '</span> ' + cat_tag(i['category']) + '</p>'
+            + ('<p>Merek: ' + esc(i['brand']) + '</p>' if i['brand'] else '')
+            + ('<p>Spesifikasi: ' + esc(i['spec']) + '</p>' if i['spec'] else '')
+            + '<p>Disimpan di: ' + esc(i['location']) + '</p>'
+            + '<p><b>Tersedia: ' + str(avail) + ' dari ' + str(i['qty']) + '</b></p>')
     if u['role'] == 'admin':
-        content += ('<p class="muted">Tanggal beli: ' + (esc(i['buy_date']) if i['buy_date'] else 'belum diisi')
-                    + ' | Harga beli: ' + (rupiah(i['price']) if i['price'] is not None else 'belum diisi') + '</p>')
+        info += ('<p class="muted">Tanggal beli: ' + (esc(i['buy_date']) if i['buy_date'] else 'belum diisi')
+                 + ' | Harga beli: ' + (rupiah(i['price']) if i['price'] is not None else 'belum diisi') + '</p>')
     if is_staff(u):
-        content += '<a class="btn" href="/item/' + str(item_id) + '/edit">Edit barang</a>'
+        info += '<a class="btn" href="/item/' + str(item_id) + '/edit">Edit barang</a> '
+    info += '<a class="btn alt" href="/">Kembali ke daftar</a>'
     if avail > 0:
         td = datetime.date.today().isoformat()
         req_fields = (num_field('qty', 'Jumlah dipinjam', 1, 1, avail)
                       + field('location', 'Rumah / lokasi penggunaan (contoh: A12)')
                       + field('start', 'Tanggal pinjam', td, 'date') + field('due', 'Target kembali', td, 'date')
                       + field('note', 'Keperluan (boleh kosong)', '', required=False))
-        content += '<details open><summary>Ajukan peminjaman</summary>' + form(r, '/item/' + str(item_id) + '/request', req_fields, 'Ajukan pinjam') + '</details>'
+        info += '<details open><summary>Ajukan peminjaman</summary>' + form(r, '/item/' + str(item_id) + '/request', req_fields, 'Ajukan pinjam') + '</details>'
         if u['role'] == 'admin':
             rec_fields = (field('borrower', 'Nama peminjam') + num_field('qty', 'Jumlah dipinjam', 1, 1, avail)
                           + field('location', 'Rumah / lokasi barang saat ini')
                           + field('start', 'Tanggal pinjam', td, 'date') + field('due', 'Target kembali', td, 'date')
                           + field('note', 'Catatan (boleh kosong)', '', required=False))
-            content += ('<details><summary>Catat pinjaman langsung (admin)</summary>'
-                        + form(r, '/item/' + str(item_id) + '/record', rec_fields, 'Catat sebagai sedang dipinjam') + '</details>')
+            info += ('<details><summary>Catat pinjaman langsung (admin)</summary>'
+                     + form(r, '/item/' + str(item_id) + '/record', rec_fields, 'Catat sebagai sedang dipinjam') + '</details>')
     else:
-        content += '<p class="muted">Semua stok sedang dipinjam.</p>'
-    content += '</div>'
+        info += '<p class="muted">Semua stok sedang dipinjam.</p>'
+    content = '<div class="card"><div class="detail"><div class="dph">' + dph + '</div><div class="info">' + info + '</div></div></div>'
     visible = rows if is_staff(u) else [l for l in rows if l['user_id'] == u['id']]
     content += '<h3>' + ('Riwayat dan posisi barang' if is_staff(u) else 'Pinjaman Anda untuk barang ini') + '</h3>'
     if not visible:
@@ -648,14 +839,14 @@ def detail(r: Request, item_id: int):
                 + ' | ' + esc(STATUS.get(l['status'], l['status'])))
         if is_late(l['status'], l['due'], today):
             line += ' <span class="late">TERLAMBAT</span>'
-        if l['returned']:
+        if l['returned'\]:
             line += ' | kembali ' + esc(l['returned'])
-        if l['lost']:
+        if l['lost'\]:
             line += ' | hilang/rusak ' + str(l['lost'])
-        if l['note']:
+        if l['note'\]:
             line += '<br><span class="muted">' + esc(l['note']) + '</span>'
         content += '<div class="card">' + line + loan_actions(r, u, l) + '</div>'
-    return page(r, 'Detail Barang', content)
+    return page(r, 'Detail Barang', content, width='mid')
 
 
 @app.post('/item/{item_id}/request')
@@ -706,22 +897,27 @@ def loans(r: Request):
     history = [l for l in rows if l['status'] not in ACTIVE]
 
     def table(items):
-        out = ('<div class="scroll"><table><tr><th>Barang</th><th>Peminjam</th><th>Lokasi</th><th>Jml</th>'
-               '<th>Mulai</th><th>Target</th><th>Status</th><th>Aksi</th></tr>')
+        out = ('<div class="scroll"><table class="stack"><thead><tr><th>Barang</th><th>Peminjam</th><th>Lokasi</th><th>Jml</th>'
+               '<th>Mulai</th><th>Target</th><th>Status</th><th>Aksi</th></tr></thead><tbody>')
         for l in items:
             st = esc(STATUS.get(l['status'], l['status']))
             if is_late(l['status'], l['due'], today):
                 st += ' <span class="late">TERLAMBAT</span>'
-            if l['lost']:
+            if l['lost'\]:
                 st += ' (hilang/rusak ' + str(l['lost']) + ')'
-            out += ('<tr><td><a href="/item/' + str(l['item_id']) + '">' + esc(l['name']) + '</a><br><span class="muted">'
-                    + esc(l['code']) + '</span></td><td>' + esc(l['who'])
-                    + '</td><td>' + esc(l['location']) + '</td><td>' + str(l['qty']) + '</td><td>' + esc(l['start'])
-                    + '</td><td>' + esc(l['due']) + '</td><td>' + st + '</td><td>' + loan_actions(r, u, l) + '</td></tr>')
-        return out + '</table></div>'
+            out += ('<tr><td data-l="Barang"><span><a href="/item/' + str(l['item_id']) + '">' + esc(l['name']) + '</a><br><span class="muted">'
+                    + esc(l['code']) + '</span></span></td>'
+                    + '<td data-l="Peminjam">' + esc(l['who']) + '</td>'
+                    + '<td data-l="Lokasi">' + esc(l['location']) + '</td>'
+                    + '<td data-l="Jumlah">' + str(l['qty']) + '</td>'
+                    + '<td data-l="Mulai">' + esc(l['start']) + '</td>'
+                    + '<td data-l="Target">' + esc(l['due']) + '</td>'
+                    + '<td data-l="Status"><span>' + st + '</span></td>'
+                    + '<td class="act">' + loan_actions(r, u, l) + '</td></tr>')
+        return out + '</tbody></table></div>'
     content = '<h3>Sedang dipinjam / menunggu</h3>' + (table(active) if active else '<div class="card muted">Tidak ada.</div>')
     content += '<h3>Riwayat selesai</h3>' + (table(history) if history else '<div class="card muted">Belum ada.</div>')
-    return page(r, 'Peminjaman', content)
+    return page(r, 'Peminjaman', content, width='wide')
 
 
 @app.post('/loan/{loan_id}/{action}')
@@ -752,100 +948,4 @@ def loan_action(r: Request, loan_id: int, action: str, csrf_value: str = Form(..
         if new == 'returned':
             extra = clean(note, 200)
             merged = (l['note'] + ' | ' if l['note'] else '') + 'Kembali: ' + extra if extra else l['note']
-            c.execute('UPDATE loans SET status=?,returned=?,lost=?,note=? WHERE id=?',
-                      (new, datetime.date.today().isoformat(), n_lost, merged, loan_id))
-            if n_lost:
-                c.execute('UPDATE items SET qty=qty-? WHERE id=?', (n_lost, l['item_id']))
-        else:
-            c.execute('UPDATE loans SET status=? WHERE id=?', (new, loan_id))
-    return go('/loans')
-
-
-# ---------------------------------------------------------------- pengguna
-@app.get('/users')
-def users(r: Request):
-    me = require(r, admin=True)
-    with db() as c:
-        rows = c.execute('SELECT id,username,role FROM users ORDER BY id').fetchall()
-    fields = (field('username', 'Username baru') + field('password', 'Password minimal 8 karakter', kind='password')
-              + select_field('role', 'Hak akses', ROLES, 'borrower'))
-    content = '<div class="card"><h3>Tambah pengguna</h3>' + form(r, '/users', fields, 'Tambah pengguna') + '</div><h3>Daftar pengguna</h3>'
-    for x in rows:
-        tag = '<span class="tag">' + esc(ROLES.get(x['role'], x['role'])) + '</span>'
-        if x['id'] == me['id']:
-            content += '<div class="card">' + esc(x['username']) + ' ' + tag + ' (akun Anda)</div>'
-        else:
-            content += ('<div class="card">' + esc(x['username']) + ' ' + tag
-                        + form(r, '/users/' + str(x['id']) + '/role', select_field('role', 'Hak akses', ROLES, x['role']), 'Ubah hak akses') + '</div>')
-    return page(r, 'Pengguna', content)
-
-
-@app.post('/users')
-def add_user(r: Request, username: str = Form(...), password: str = Form(...), role: str = Form(...), csrf_value: str = Form(..., alias='csrf')):
-    require(r, admin=True)
-    check_csrf(r, csrf_value)
-    if len(username.strip()) < 3 or len(password) < 8 or role not in ROLES:
-        raise HTTPException(400, 'Data pengguna tidak valid')
-    with db() as c:
-        try:
-            c.execute('INSERT INTO users(username,password,role) VALUES(?,?,?)', (username.strip(), hash_password(password), role))
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, 'Username sudah digunakan')
-    return go('/users')
-
-
-@app.post('/users/{user_id}/role')
-def change_role(r: Request, user_id: int, role: str = Form(...), csrf_value: str = Form(..., alias='csrf')):
-    me = require(r, admin=True)
-    check_csrf(r, csrf_value)
-    if role not in ROLES:
-        raise HTTPException(400, 'Hak akses tidak valid')
-    if user_id == me['id']:
-        raise HTTPException(400, 'Hak akses akun sendiri tidak bisa diubah')
-    with db() as c:
-        if not c.execute('SELECT id FROM users WHERE id=?', (user_id,)).fetchone():
-            raise HTTPException(404)
-        c.execute('UPDATE users SET role=? WHERE id=?', (role, user_id))
-    return go('/users')
-
-
-# ===== ZLINK - Home Assistant Ingress compatibility =====
-_INGRESS_RE = _re.compile(r"/api/hassio_ingress/[A-Za-z0-9_-]+")
-_ATTR_RE = _re.compile(r'(href|src|action)="/(?!/)')
-
-
-@app.middleware("http")
-async def ingress_path_fix(request, call_next):
-    response = await call_next(request)
-
-    # HA 2026.12+ mengirim X-Forwarded-Prefix; X-Ingress-Path (lama) cukup sebagai cadangan.
-    prefix = (request.headers.get("x-forwarded-prefix") or request.headers.get("x-ingress-path") or "").rstrip("/")
-    if not _INGRESS_RE.fullmatch(prefix):
-        return response
-
-    headers = dict(response.headers)
-    raw_cookies = response.headers.getlist("set-cookie")
-
-    loc = headers.get("location", "")
-    if loc.startswith("/") and not loc.startswith("//"):
-        headers["location"] = prefix + loc
-
-    if "text/html" in headers.get("content-type", ""):
-        body = b""
-        async for chunk in response.body_iterator:
-            body += chunk
-        text = body.decode("utf-8")
-        text = _ATTR_RE.sub(lambda m: m.group(1) + '="' + prefix + '/', text)
-        body = text.encode("utf-8")
-        for k in ("content-length", "set-cookie"):
-            headers.pop(k, None)
-        new = _Response(content=body, status_code=response.status_code,
-                        headers=headers, media_type=None)
-        for ck in raw_cookies:
-            new.headers.append("set-cookie", ck)
-        return new
-
-    if "location" in headers:
-        response.headers["location"] = headers["location"]
-    return response
-# ===== END ZLINK INGRESS =====
+            c.
