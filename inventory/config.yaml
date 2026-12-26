@@ -1,5 +1,5 @@
 name: "ZLINK Inventory"
-version: "0.1.4"
+version: "0.2.0"
 slug: "inventory"
 description: "Inventory Management System ZLINK"
 url: "https://github.com/bayuarifa/ha-inventory"
