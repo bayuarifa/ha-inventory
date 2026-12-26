@@ -523,7 +523,7 @@ def item_card(i, hs, today):
     iid = str(i['id'])
     avail = i['qty'] - i['held']
     late = any(is_late(h['status'], h['due'], today) for h in hs)
-    if i['photo'\]:
+    if i['photo']:
         ph = '<img loading="lazy" alt="" src="/photo/' + iid + '">'
     else:
         ph = '<span class="ic">' + initial(i['name']) + '</span>'
@@ -734,7 +734,7 @@ def photo(r: Request, item_id: int):
     require(r)
     with db() as c:
         i = c.execute('SELECT photo FROM items WHERE id=?', (item_id,)).fetchone()
-    if not i or not i['photo'\]:
+    if not i or not i['photo']:
         raise HTTPException(404)
     path = DATA / 'photos' / Path(i['photo']).name
     if not path.exists():
@@ -796,7 +796,7 @@ def detail(r: Request, item_id: int):
         raise HTTPException(404)
     held = sum(l['qty'] for l in rows if l['status'] in ACTIVE)
     avail = i['qty'] - held
-    if i['photo'\]:
+    if i['photo']:
         dph = '<img alt="' + esc(i['name']) + '" src="/photo/' + str(item_id) + '">'
     else:
         dph = '<span class="ic">' + initial(i['name']) + '</span>'
@@ -839,11 +839,11 @@ def detail(r: Request, item_id: int):
                 + ' | ' + esc(STATUS.get(l['status'], l['status'])))
         if is_late(l['status'], l['due'], today):
             line += ' <span class="late">TERLAMBAT</span>'
-        if l['returned'\]:
+        if l['returned']:
             line += ' | kembali ' + esc(l['returned'])
-        if l['lost'\]:
+        if l['lost']:
             line += ' | hilang/rusak ' + str(l['lost'])
-        if l['note'\]:
+        if l['note']:
             line += '<br><span class="muted">' + esc(l['note']) + '</span>'
         content += '<div class="card">' + line + loan_actions(r, u, l) + '</div>'
     return page(r, 'Detail Barang', content, width='mid')
@@ -903,7 +903,7 @@ def loans(r: Request):
             st = esc(STATUS.get(l['status'], l['status']))
             if is_late(l['status'], l['due'], today):
                 st += ' <span class="late">TERLAMBAT</span>'
-            if l['lost'\]:
+            if l['lost']:
                 st += ' (hilang/rusak ' + str(l['lost']) + ')'
             out += ('<tr><td data-l="Barang"><span><a href="/item/' + str(l['item_id']) + '">' + esc(l['name']) + '</a><br><span class="muted">'
                     + esc(l['code']) + '</span></span></td>'
@@ -920,7 +920,6 @@ def loans(r: Request):
     return page(r, 'Peminjaman', content, width='wide')
 
 
-@app.post('/loan/{loan_id}/{action}')
 @app.post('/loan/{loan_id}/{action}')
 def loan_action(r: Request, loan_id: int, action: str, csrf_value: str = Form(..., alias='csrf'),
                 lost: str = Form('0'), note: str = Form('')):
