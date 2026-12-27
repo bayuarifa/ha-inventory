@@ -1,5 +1,5 @@
 name: "ZLINK Inventory"
-version: "0.5.5"
+version: "0.7.0"
 slug: "inventory"
 description: "Inventory Management System ZLINK"
 url: "https://github.com/bayuarifa/ha-inventory"
@@ -23,6 +23,6 @@ ports:
   8000/tcp: 8088
 
 ports_description:
-  8000/tcp: "ZLINK Inventory Local Web Interface"
+  8000/tcp: "ZLINK Inventory Web Interface"
 
 webui: "http://[HOST]:[PORT:8000]"
